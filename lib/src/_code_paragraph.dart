@@ -8,6 +8,9 @@ class _ParagraphImpl extends IParagraph {
   final String text;
   final TextSpan span;
   final ui.Paragraph paragraph;
+  // Where the paragraph's text has word joiners that [text] does not.
+  // Every position goes through it on its way in or out.
+  final _WrapJoins joins;
   final bool _trucated;
   final double _preferredLineHeight;
   final int _lineCount;
@@ -19,6 +22,7 @@ class _ParagraphImpl extends IParagraph {
     required this.text,
     required this.span,
     required this.paragraph,
+    required this.joins,
     required bool trucated,
     required double preferredLineHeight,
   }) : _trucated = trucated,
@@ -60,7 +64,10 @@ class _ParagraphImpl extends IParagraph {
   @override
   TextPosition getPosition(Offset offset) {
     final TextPosition position = paragraph.getPositionForOffset(offset);
-    return position;
+    return TextPosition(
+      offset: joins.toText(position.offset),
+      affinity: position.affinity,
+    );
   }
 
   @override
@@ -89,12 +96,23 @@ class _ParagraphImpl extends IParagraph {
 
   @override
   TextRange getWord(Offset offset) {
-    return paragraph.getWordBoundary(getPosition(offset));
+    final TextRange word = paragraph.getWordBoundary(paragraph.getPositionForOffset(offset));
+    return TextRange(
+      start: joins.toText(word.start),
+      end: joins.toText(word.end),
+    );
   }
 
   @override
   TextRange getLineBoundary(TextPosition position) {
-    return paragraph.getLineBoundary(position);
+    final TextRange line = paragraph.getLineBoundary(TextPosition(
+      offset: joins.toParagraph(position.offset),
+      affinity: position.affinity,
+    ));
+    return TextRange(
+      start: joins.toText(line.start),
+      end: joins.toText(line.end),
+    );
   }
 
   @override
@@ -128,7 +146,7 @@ class _ParagraphImpl extends IParagraph {
     if (range.isCollapsed) {
       return const [];
     }
-    return paragraph.getBoxesForRange(range.start, range.end, boxHeightStyle: ui.BoxHeightStyle.max).map((e) => e.toRect()).toList();
+    return paragraph.getBoxesForRange(joins.toParagraph(range.start), joins.toParagraphEnd(range.end), boxHeightStyle: ui.BoxHeightStyle.max).map((e) => e.toRect()).toList();
   }
 
   Offset? _getOffsetDownstream(int position) {
@@ -139,8 +157,9 @@ class _ParagraphImpl extends IParagraph {
     // Check for multi-code-unit glyphs such as emojis or zero width joiner.
     final int graphemeClusterLength = _isUtf16Surrogate(nextCodeUnit) ||
       _isUnicodeDirectionality(nextCodeUnit) || codeUnitAt(position) == _zwjUtf16 ? 2 : 1;
-    final List<TextBox> boxes = paragraph.getBoxesForRange(position,
-      position + graphemeClusterLength, boxHeightStyle: ui.BoxHeightStyle.strut);
+    final int start = joins.toParagraph(position);
+    final List<TextBox> boxes = paragraph.getBoxesForRange(start,
+      start + graphemeClusterLength, boxHeightStyle: ui.BoxHeightStyle.strut);
     if (boxes.isEmpty) {
       return null;
     }
@@ -155,8 +174,9 @@ class _ParagraphImpl extends IParagraph {
     // Check for multi-code-unit glyphs such as emojis or zero width joiner.
     final int graphemeClusterLength = _isUtf16Surrogate(prevCodeUnit) ||
       _isUnicodeDirectionality(prevCodeUnit) || codeUnitAt(position) == _zwjUtf16 ? 2 : 1;
-    final List<TextBox> boxes = paragraph.getBoxesForRange(position - graphemeClusterLength,
-      position, boxHeightStyle: ui.BoxHeightStyle.strut);
+    final int start = joins.toParagraph(position - graphemeClusterLength);
+    final List<TextBox> boxes = paragraph.getBoxesForRange(start,
+      start + graphemeClusterLength, boxHeightStyle: ui.BoxHeightStyle.strut);
     if (boxes.isEmpty) {
       return null;
     }
@@ -310,17 +330,171 @@ class _CodeParagraphProvider {
     if (style == null) {
       throw AssertionError('Must call updateBaseStyle before build Paragraph.');
     }
+    final ui.ParagraphConstraints constraints = _constraints!;
+    // A line that wraps breaks only at a space.
+    final _WrapJoins joins = constraints.width.isFinite
+      ? _WrapJoins.of(plainText)
+      : _WrapJoins.none;
     final ui.ParagraphBuilder builder = ui.ParagraphBuilder(style);
-    span.build(builder);
+    joins.joinSpan(span).build(builder);
     final ui.Paragraph paragraph = builder.build();
-    paragraph.layout(_constraints!);
+    paragraph.layout(constraints);
     return _ParagraphImpl(
       text: plainText,
       span: span,
       paragraph: paragraph,
+      joins: joins,
       trucated: trucated,
       preferredLineHeight: _preferredLineHeight!,
     );
   }
+
+}
+
+/// Keeps a wrapped line from breaking inside a word of code.
+///
+/// The text engine breaks lines by Unicode's rules, which allow a break
+/// between two `+`, so `i++` could wrap as `i+` / `+`. A paragraph that
+/// wraps is built with a word joiner (U+2060) between every two printable
+/// ASCII characters, so it breaks only at a space, or anywhere when a run
+/// is too long for a row. The joiners are only in the paragraph: the line's
+/// text and span stay as written, and positions are mapped between them.
+/// Other characters are left alone, so no joiner lands inside a surrogate
+/// pair or a cluster with combining marks.
+class _WrapJoins {
+
+  static const String _wordJoiner = '\u2060';
+
+  static const _WrapJoins none = _WrapJoins._(<int>[]);
+
+  /// Offsets in the text that a joiner sits just before, in order.
+  final List<int> _joins;
+
+  const _WrapJoins._(this._joins);
+
+  factory _WrapJoins.of(String text) {
+    final List<int> joins = [];
+    for (int index = 1; index < text.length; index++) {
+      if (_joinable(text.codeUnitAt(index - 1)) && _joinable(text.codeUnitAt(index))) {
+        joins.add(index);
+      }
+    }
+    return joins.isEmpty ? none : _WrapJoins._(joins);
+  }
+
+  static bool _joinable(int codeUnit) => codeUnit > 0x20 && codeUnit < 0x7f;
+
+  /// How many joiners come before the text's character at [offset].
+  int _joinsUpTo(int offset) {
+    int low = 0;
+    int high = _joins.length;
+    while (low < high) {
+      final int middle = (low + high) >> 1;
+      if (_joins[middle] <= offset) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low;
+  }
+
+  /// The paragraph offset of the text's character at [offset].
+  int toParagraph(int offset) => offset + _joinsUpTo(offset);
+
+  /// The paragraph offset just after the text's character before [offset]:
+  /// the end of a range, which leaves out the joiner after it.
+  int toParagraphEnd(int offset) => offset <= 0 ? 0 : toParagraph(offset - 1) + 1;
+
+  /// The text offset of paragraph offset [offset]: either side of a joiner
+  /// is the same place in the text.
+  int toText(int offset) {
+    // The joiner before the text's character at _joins[k] is at paragraph
+    // offset _joins[k] + k, which only grows with k.
+    int low = 0;
+    int high = _joins.length;
+    while (low < high) {
+      final int middle = (low + high) >> 1;
+      if (_joins[middle] + middle < offset) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return offset - low;
+  }
+
+  /// [text], which starts at offset [start] of the line, with its joiners
+  /// in place.
+  String _joinText(String text, int start) {
+    final StringBuffer joined = StringBuffer();
+    int next = _joinsUpTo(start - 1);
+    for (int index = 0; index < text.length; index++) {
+      if (next < _joins.length && _joins[next] == start + index) {
+        joined.write(_wordJoiner);
+        next++;
+      }
+      joined.writeCharCode(text.codeUnitAt(index));
+    }
+    return joined.toString();
+  }
+
+  /// [span] with its joiners in place, styled as before.
+  TextSpan joinSpan(TextSpan span) {
+    if (_joins.isEmpty) {
+      return span;
+    }
+    int start = 0;
+    TextSpan join(TextSpan span) {
+      String? text = span.text;
+      if (text != null) {
+        final int end = start + text.length;
+        text = _joinText(text, start);
+        start = end;
+      }
+      final List<InlineSpan>? children = span.children?.map((child) {
+        if (child is TextSpan) {
+          return join(child);
+        }
+        start += child.toPlainText().length;
+        return child;
+      }).toList();
+      return TextSpan(
+        text: text,
+        children: children,
+        style: span.style,
+        recognizer: span.recognizer,
+        mouseCursor: span.mouseCursor,
+        onEnter: span.onEnter,
+        onExit: span.onExit,
+        semanticsLabel: span.semanticsLabel,
+        locale: span.locale,
+        spellOut: span.spellOut,
+      );
+    }
+    return join(span);
+  }
+
+}
+
+/// A line of code as the editor lays it out when lines wrap,
+/// for measuring it the same way outside the editor (how many rows it
+/// takes, where its caret is).
+class CodeWrapText {
+
+  final _WrapJoins _joins;
+
+  /// The line with a word joiner wherever it may not break.
+  final String text;
+
+  factory CodeWrapText(String line) {
+    final _WrapJoins joins = _WrapJoins.of(line);
+    return CodeWrapText._(joins, joins._joinText(line, 0));
+  }
+
+  CodeWrapText._(this._joins, this.text);
+
+  /// The offset in [text] of the line's character at [offset].
+  int offsetOf(int offset) => _joins.toParagraph(offset);
 
 }
